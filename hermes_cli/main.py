@@ -5050,6 +5050,13 @@ def cmd_kanban(args):
     return kanban_command(args)
 
 
+def cmd_controller(args):
+    """Planning-only Hermes Controller v0."""
+    from hermes_cli.controller import controller_command
+
+    return controller_command(args)
+
+
 def cmd_hooks(args):
     """Shell-hook inspection and management."""
     from hermes_cli.hooks import hooks_command
@@ -8784,6 +8791,13 @@ def main():
     from hermes_cli.kanban import build_parser as _build_kanban_parser
     kanban_parser = _build_kanban_parser(subparsers)
     kanban_parser.set_defaults(func=cmd_kanban)
+
+    # =========================================================================
+    # controller command — planning-only durable workflow control plane
+    # =========================================================================
+    from hermes_cli.controller import build_parser as _build_controller_parser
+    controller_parser = _build_controller_parser(subparsers)
+    controller_parser.set_defaults(func=cmd_controller)
 
     # =========================================================================
     # hooks command — shell-hook inspection and management
