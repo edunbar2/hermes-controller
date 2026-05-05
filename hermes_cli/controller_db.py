@@ -16,7 +16,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Iterable
 
-from hermes_constants import get_default_hermes_root
+from hermes_cli.constants import get_controller_root
 
 POLLING_DEFAULTS = {"default_seconds": 10, "active_seconds": 5}
 EXECUTION_ENABLED = False
@@ -75,7 +75,7 @@ def get_controller_db_path() -> Path:
     override = os.environ.get("HERMES_CONTROLLER_DB", "").strip()
     if override:
         return Path(override).expanduser()
-    return get_default_hermes_root() / "controller" / "controller.db"
+    return get_controller_root() / "controller" / "controller.db"
 
 
 def reject_secret_like(value: Any, *, field: str = "value") -> None:
@@ -529,7 +529,57 @@ def complete_task(task_id: str, summary: str, artifacts: Iterable[str] = ()) -> 
                 unblocked.append(dep[0])
                 dep_task = get_task(conn, dep[0])
                 _event(conn, "task_ready", task_id=dep[0], job_id=dep_task["job_id"] if dep_task else None, details={"reason": "dependency_completed", "dependency": task_id})
-        return {"task": get_task(conn, task_id), "unblocked_task_ids": unblocked, "next_task_available_for_agent": _peek_next_ready(conn, task["agent_name"])}
+        return {
+            "task": get_task(conn, task_id),
+            "unblocked_task_ids": unblocked,
+            "next_task_available_for_agent": _peek_next_ready(conn, task["agent_name"]),
+        }
+
+
+def dispatch_next_for_agent(agent_name: str, conn: sqlite3.Connection | None = None) -> dict[str, Any] | None:
+    """Check if there is a next ready task for the given agent and dispatch it.
+    
+    If EXECUTION_ENABLED is True, automatically assigns and runs the next
+    ready task. Otherwise just assigns it to 'assigned' status.
+
+    Args:
+        agent_name: The agent profile name to check for ready tasks.
+        conn: Optional existing connection. If None, creates new one.
+
+    Returns:
+        The assigned task dict or None if no ready task exists.
+    """
+    own_conn = conn is None
+    if conn is None:
+        conn = _conn().__enter__()
+    
+    try:
+        task = _peek_next_ready_readonly(conn, agent_name)
+        if not task:
+            return None
+
+        ts = now_ts()
+        conn.execute(
+            "UPDATE tasks SET status='assigned', assigned_at=?, updated_at=? WHERE id=?",
+            (ts, ts, task["id"]),
+        )
+        _event(conn, "task_dispatched_auto", task_id=task["id"], job_id=task["job_id"],
+               details={"agent": agent_name, "execution_enabled": EXECUTION_ENABLED})
+
+        if EXECUTION_ENABLED:
+            from hermes_cli.dispatcher import dispatch_task
+            try:
+                result = dispatch_task(conn, task["id"], agent_name)
+                return {"task": task, "dispatch_result": result}
+            except Exception as exc:
+                _event(conn, "task_auto_dispatch_failed", task_id=task["id"],
+                       details={"agent": agent_name, "error": str(exc)})
+                return {"task": task, "dispatch_error": str(exc)}
+
+        return {"task": get_task(conn, task["id"])}
+    finally:
+        if own_conn:
+            conn.close()
 
 
 def _peek_next_ready(conn: sqlite3.Connection, agent: str) -> dict[str, Any] | None:
@@ -560,17 +610,32 @@ def counts() -> dict[str, int]:
         }
 
 
+def get_execution_enabled() -> bool:
+    """Read the execution_enabled flag from the database metadata.
+
+    Returns:
+        True if execution is enabled, False otherwise.
+    """
+    with _conn() as conn:
+        row = conn.execute(
+            "SELECT value FROM controller_metadata WHERE key='execution_enabled'"
+        ).fetchone()
+        if row:
+            return row[0].lower() == "true"
+        return False
+
+
 def status() -> dict[str, Any]:
     ensure_db()
     path = get_controller_db_path()
     with connect(path) as conn:
         wal = conn.execute("PRAGMA journal_mode").fetchone()[0]
+    exec_enabled = get_execution_enabled()
     return {
         "db_path": str(path),
         "counts": counts(),
         "polling_defaults": POLLING_DEFAULTS,
-        "execution_enabled": False,
-        "planning_only": True,
+        "execution_enabled": exec_enabled,
         "journal_mode": wal,
     }
 
@@ -600,3 +665,250 @@ def board_projection() -> dict[str, Any]:
             "artifacts": artifacts,
             "recent_events": recent_events,
         }
+
+
+# ---- Step 4: Approval gate mechanism ----
+
+def create_approval_request(task_id: str, job_id: str, action_descriptor: str,
+                            scope_dict: dict[str, Any],
+                            risk_level: str = "planning") -> dict[str, Any]:
+    """Create an approval request for a task and pause it.
+
+    Args:
+        task_id: The task that needs approval.
+        job_id: The job the task belongs to.
+        action_descriptor: Human-readable description of the pending action.
+        scope_dict: Dictionary describing the scope of the requested action.
+        risk_level: Risk level (planning/low/medium/high).
+
+    Returns:
+        The approval request dict.
+
+    Raises:
+        ValueError: If the task does not exist.
+    """
+    reject_secret_like(action_descriptor, field="approval.action_descriptor")
+    reject_secret_like(scope_dict, field="approval.scope")
+
+    if risk_level not in VALID_RISK_LEVELS:
+        raise ValueError(f"invalid risk_level: {risk_level}")
+
+    approval_id = new_id("appr")
+    ts = now_ts()
+    scope_json = json.dumps(scope_dict, sort_keys=True)
+
+    with _conn() as conn:
+        if not conn.execute("SELECT 1 FROM tasks WHERE id=?", (task_id,)).fetchone():
+            raise ValueError(f"unknown task: {task_id}")
+
+        request_digest = f"{approval_id}:{task_id}:{action_descriptor}"[:128]
+
+        conn.execute(
+            "INSERT INTO approval_requests(id,task_id,job_id,status,risk_level,"
+            "scope_json,action_descriptor,request_digest,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+            (approval_id, task_id, job_id, "pending", risk_level,
+             scope_json, action_descriptor, request_digest, ts),
+        )
+
+        conn.execute(
+            "UPDATE tasks SET status='waiting_for_approval', updated_at=? WHERE id=?",
+            (ts, task_id),
+        )
+        _event(conn, "approval_requested", task_id=task_id, job_id=job_id,
+               details={"approval_id": approval_id, "risk_level": risk_level})
+
+        return dict(conn.execute("SELECT * FROM approval_requests WHERE id=?", (approval_id,)).fetchone())
+
+
+def resolve_approval(approval_id: str, approved: bool, approver: str,
+                     note: str = "") -> dict[str, Any]:
+    """Resolve a pending approval request.
+
+    Args:
+        approval_id: The ID of the approval request to resolve.
+        approved: Whether the request is approved (True) or denied (False).
+        approver: The name of the person/system resolving the request.
+        note: Optional resolution note.
+
+    Returns:
+        The updated approval request dict.
+
+    Raises:
+        ValueError: If the approval request does not exist or is not pending.
+    """
+    ts = now_ts()
+
+    with _conn() as conn:
+        approval = conn.execute(
+            "SELECT * FROM approval_requests WHERE id=?", (approval_id,)
+        ).fetchone()
+
+        if not approval:
+            raise ValueError(f"unknown approval request: {approval_id}")
+
+        if approval["status"] != "pending":
+            raise ValueError(
+                f"approval request is not pending (current status: {approval['status']}): {approval_id}"
+            )
+
+        new_status = "approved" if approved else "denied"
+
+        conn.execute(
+            "UPDATE approval_requests SET status=?, resolved_at=?, approver=?, "
+            "resolution_note=? WHERE id=?",
+            (new_status, ts, approver, note[:500] if note else "", approval_id),
+        )
+
+        task = get_task(conn, approval["task_id"])
+        if task:
+            if approved:
+                conn.execute(
+                    "UPDATE tasks SET status='assigned', updated_at=? WHERE id=?",
+                    (ts, task["id"]),
+                )
+            else:
+                conn.execute(
+                    "UPDATE tasks SET status='blocked', updated_at=? WHERE id=?",
+                    (ts, task["id"]),
+                )
+
+        _event(
+            conn, "approval_resolved",
+            task_id=approval["task_id"], job_id=approval["job_id"],
+            details={
+                "approval_id": approval_id,
+                "approved": approved,
+                "approver": approver,
+                "note": note[:200] if note else "",
+            },
+        )
+
+        return dict(conn.execute(
+            "SELECT * FROM approval_requests WHERE id=?", (approval_id,)
+        ).fetchone())
+
+
+def list_pending_approvals() -> list[dict[str, Any]]:
+    """Return all pending approval requests.
+
+    Returns:
+        A list of approval request dicts.
+    """
+    with _conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM approval_requests WHERE status='pending' ORDER BY created_at ASC"
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+# ---- Step 5: Synthesis/aggregation ----
+
+def synthesize_job(job_id: str) -> dict[str, Any]:
+    """Synthesize a summary of all tasks in a job.
+
+    Checks that all tasks in the job are in a terminal state, collects
+    summaries, and marks the job as completed.
+
+    Args:
+        job_id: The job ID to synthesize.
+
+    Returns:
+        Dict with job_id, synthesis_text, and task_summaries_count.
+
+    Raises:
+        ValueError: If the job does not exist or not all tasks are terminal.
+    """
+    terminal_states = {"completed", "failed", "cancelled"}
+
+    with _conn() as conn:
+        job = conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+        if not job:
+            raise ValueError(f"unknown job: {job_id}")
+
+        tasks = [
+            dict(r) for r in conn.execute(
+                "SELECT * FROM tasks WHERE job_id=? ORDER BY created_at ASC",
+                (job_id,),
+            ).fetchall()
+        ]
+
+        if not tasks:
+            raise ValueError(f"job has no tasks: {job_id}")
+
+        non_terminal = [t for t in tasks if t["status"] not in terminal_states]
+        if non_terminal:
+            task_descriptions = []
+            for t in non_terminal:
+                task_descriptions.append(f"{t['id']} ({t['status']})")
+            raise ValueError(
+                "not all tasks are terminal; these are still active: "
+                + ", ".join(task_descriptions)
+            )
+
+        lines = []
+        lines.append(f"SYNTHESIS: {job['title']}")
+        lines.append(f"Job ID: {job_id}")
+        lines.append(f"Status: completed")
+        lines.append("")
+
+        for t in tasks:
+            summary_preview = (t.get("summary") or "No summary")[:200]
+            lines.append(
+                f"- [{t['status']}] {t['title']}: {summary_preview}"
+            )
+
+        synthesis_text = "\n".join(lines)
+
+        ts = now_ts()
+        conn.execute(
+            "UPDATE jobs SET status='completed', completed_at=?, updated_at=? WHERE id=?",
+            (ts, ts, job_id),
+        )
+        _event(conn, "job_synthesized", job_id=job_id,
+               details={"task_count": len(tasks), "synthesis_length": len(synthesis_text)})
+
+        return {
+            "job_id": job_id,
+            "synthesis_text": synthesis_text,
+            "task_summaries_count": len(tasks),
+        }
+
+
+# ---- Execution toggle ----
+
+def set_execution_enabled(enabled: bool) -> dict[str, Any]:
+    """Toggle the execution_enabled flag in the database metadata.
+
+    Args:
+        enabled: True to enable execution, False to disable.
+
+    Returns:
+        Dict with the new execution_enabled value.
+    """
+    ts = now_ts()
+    value = "true" if enabled else "false"
+
+    with _conn() as conn:
+        conn.execute(
+            "INSERT INTO controller_metadata(key,value,updated_at) VALUES(?,?,?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+            ("execution_enabled", value, ts),
+        )
+        _event(conn, "execution_flag_changed",
+               details={"new_value": value})
+
+        return {"execution_enabled": enabled}
+
+
+def get_assembled_prompt_for_task(task_id: str) -> str:
+    """Get the assembled delegation prompt for a task without dispatching it.
+
+    Args:
+        task_id: The task ID to get the prompt for.
+
+    Returns:
+        The assembled prompt string.
+    """
+    with _conn() as conn:
+        from hermes_cli.dispatcher import assemble_delegation_prompt
+        return assemble_delegation_prompt(conn, task_id)

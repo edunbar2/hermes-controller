@@ -1,0 +1,8 @@
+[project]
+name = "hermes-controller"
+version = "0.1.0"
+description = "Hermes Agent Controller - planning and execution dispatch"
+requires-python = ">=3.11"
+
+[project.scripts]
+hermes-controller = "hermes_cli.controller:main"
