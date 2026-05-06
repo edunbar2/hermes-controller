@@ -1,0 +1,25 @@
+[Unit]
+Description=Hermes Controller V2 Dispatcher
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/edunbar/hermes-controller
+ExecStart=/home/edunbar/hermes-controller/venv/bin/python3 /home/edunbar/hermes-controller/v2_dispatcher.py 0
+Restart=on-failure
+RestartSec=30
+StandardOutput=journal
+StandardError=journal
+
+Environment=HOME=/home/edunbar
+Environment=HERMES_CONTROLLER_ROOT=/home/edunbar/.hermes
+Environment=PATH=/home/edunbar/.local/bin:/usr/local/bin:/usr/bin:/bin
+
+# Security hardening
+NoNewPrivileges=true
+ProtectHome=read-only
+ReadWritePaths=/home/edunbar/.hermes/controller
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,17 @@
+[Unit]
+Description=Hermes Controller Dispatcher — polls & dispatches agent tasks
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/edunbar/hermes-controller
+ExecStart=/home/edunbar/hermes-controller/venv/bin/python3 /home/edunbar/hermes-controller/v2_dispatcher.py 0
+Restart=always
+RestartSec=10
+
+Environment=HOME=/home/edunbar
+Environment=HERMES_CONTROLLER_ROOT=/home/edunbar/.hermes
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=default.target
