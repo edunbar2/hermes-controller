@@ -35,7 +35,12 @@ def _risk_value(level: str) -> int:
 
 
 def _cap_risk_level(requested: str, agent_max: str) -> str:
-    return requested if _risk_value(requested) <= _risk_value(agent_max) else agent_max
+    """No longer caps risk — profiles are all 'high'.
+
+    Review enforcement is handled at dispatch/execution time based on
+    the task's risk_level, not by capping what can be assigned.
+    """
+    return requested
 VALID_TASK_STATUSES = {
     "draft",
     "queued",
@@ -63,13 +68,13 @@ _SECRET_PATTERNS = [
 ]
 
 DEFAULT_AGENT_PROFILES = {
-    "Athena": {"role": "research", "max_risk_level": "low"},
-    "Hephaestus": {"role": "implementation", "max_risk_level": "medium"},
+    "Athena": {"role": "research", "max_risk_level": "high"},
+    "Hephaestus": {"role": "implementation", "max_risk_level": "high"},
     "Aegis": {"role": "risk-review", "max_risk_level": "high"},
-    "Daedalus": {"role": "architecture", "max_risk_level": "medium"},
-    "Argus": {"role": "operations-readiness", "max_risk_level": "medium"},
-    "Vox": {"role": "voice-audio", "max_risk_level": "low"},
-    "Hermione": {"role": "conversation-orchestration", "max_risk_level": "medium"},
+    "Daedalus": {"role": "architecture", "max_risk_level": "high"},
+    "Argus": {"role": "operations-readiness", "max_risk_level": "high"},
+    "Vox": {"role": "voice-audio", "max_risk_level": "high"},
+    "Hermione": {"role": "conversation-orchestration", "max_risk_level": "high"},
 }
 
 
@@ -581,6 +586,63 @@ def complete_task(task_id: str, summary: str, artifacts: Iterable[str] = ()) -> 
         }
 
 
+def ensure_review_for_task(conn: sqlite3.Connection, task: dict[str, Any]) -> bool:
+    """Create approval requests if task risk level requires review.
+
+    Returns:
+        True if the task is ready to dispatch (no approval needed or already approved).
+        False if the task is now waiting_for_approval.
+    """
+    risk = task.get("risk_level", "planning")
+    if risk == "planning":
+        return True  # No review needed for planning tasks
+    if risk == "low":
+        return True  # No review needed for low-risk tasks
+
+    # Check if there's already a pending approval for this task
+    existing = conn.execute(
+        "SELECT id FROM approval_requests WHERE task_id=? AND status='pending'",
+        (task["id"],)
+    ).fetchone()
+    if existing:
+        return False  # Already waiting for approval
+
+    # Check if there's an approved approval (already reviewed)
+    approved = conn.execute(
+        "SELECT id FROM approval_requests WHERE task_id=? AND status='approved'",
+        (task["id"],)
+    ).fetchone()
+    if approved:
+        return True  # Already approved
+
+    # Need to create approval request
+    ts = now_ts()
+    if risk == "medium":
+        # Medium risk: Hermione approval required
+        scope = {"risk_level": risk, "agent": task["agent_name"], "title": task["title"]}
+        approval = create_approval_request(
+            task_id=task["id"],
+            job_id=task["job_id"],
+            action_descriptor=f"Medium-risk task requires Hermione approval: {task['title']}",
+            scope_dict=scope,
+            risk_level="medium"
+        )
+        return False  # Now waiting for approval
+    elif risk == "high":
+        # High risk: Aegis + Hermione + user approval required
+        scope = {"risk_level": risk, "agent": task["agent_name"], "title": task["title"],
+                 "required_reviewers": ["Aegis", "Hermione", "user"]}
+        approval = create_approval_request(
+            task_id=task["id"],
+            job_id=task["job_id"],
+            action_descriptor=f"High-risk task requires Aegis+Hermione+user approval: {task['title']}",
+            scope_dict=scope,
+            risk_level="high"
+        )
+        return False  # Now waiting for approval
+    return True
+
+
 def dispatch_next_for_agent(agent_name: str, conn: sqlite3.Connection | None = None) -> dict[str, Any] | None:
     """Check if there is a next ready task for the given agent and dispatch it.
     
@@ -602,6 +664,12 @@ def dispatch_next_for_agent(agent_name: str, conn: sqlite3.Connection | None = N
         task = _peek_next_ready_readonly(conn, agent_name)
         if not task:
             return None
+
+        # Check if review is required based on risk level
+        if not ensure_review_for_task(conn, task):
+            # Task is now waiting_for_approval, not ready to dispatch
+            task.update(get_task(conn, task["id"]))
+            return {"task": task, "status": "waiting_for_approval"}
 
         ts = now_ts()
         conn.execute(
@@ -683,6 +751,7 @@ def status() -> dict[str, Any]:
         "counts": counts(),
         "polling_defaults": POLLING_DEFAULTS,
         "execution_enabled": exec_enabled,
+        "planning_only": not exec_enabled,
         "journal_mode": wal,
     }
 
@@ -715,6 +784,44 @@ def board_projection() -> dict[str, Any]:
 
 
 # ---- Step 4: Approval gate mechanism ----
+
+def _notify_approval_request(approval: dict[str, Any]) -> None:
+    """Best-effort notification to Hermione about a new approval request.
+
+    Uses subprocess to call signal-cli directly, avoiding circular imports
+    with the rest of the hermes agent tooling.
+    """
+    try:
+        task = get_task(None, approval["task_id"]) if approval.get("task_id") else None
+        risk = approval.get("risk_level", "unknown")
+        desc = approval.get("action_descriptor", "No description")
+        msg = (
+            f"APPROVAL REQUESTED\n"
+            f"ID: {approval['id']}\n"
+            f"Risk: {risk}\n"
+            f"Task: {task['title'] if task else 'unknown'}\n"
+            f"Description: {desc}\n"
+            f"Respond: hermes controller approve {approval['id']} --approve --approver Hermione"
+        )
+        # Try sending via signal-cli subprocess
+        import subprocess
+        result = subprocess.run(
+            [
+                os.path.expanduser("~/.local/bin/signal-cli"),
+                "-a", os.environ.get("SIGNAL_ACCOUNT", "+14048280883"),
+                "send",
+                "-m", msg,
+                "+17063472750",
+            ],
+            capture_output=True, timeout=10,
+        )
+        if result.returncode != 0:
+            # Log but don't fail the approval creation
+            print(f"Warning: signal-cli notification failed: {result.stderr.decode()}", file=__import__("sys").stderr)
+    except Exception as exc:
+        # Best effort: log and continue
+        print(f"Warning: approval notification failed: {exc}", file=__import__("sys").stderr)
+
 
 def create_approval_request(task_id: str, job_id: str, action_descriptor: str,
                             scope_dict: dict[str, Any],
@@ -764,7 +871,11 @@ def create_approval_request(task_id: str, job_id: str, action_descriptor: str,
         _event(conn, "approval_requested", task_id=task_id, job_id=job_id,
                details={"approval_id": approval_id, "risk_level": risk_level})
 
-        return dict(conn.execute("SELECT * FROM approval_requests WHERE id=?", (approval_id,)).fetchone())
+        approval_dict = dict(conn.execute("SELECT * FROM approval_requests WHERE id=?", (approval_id,)).fetchone())
+        # Best-effort notification to Hermione
+        _notify_approval_request(approval_dict)
+
+        return approval_dict
 
 
 def _unblock_dependents_after_approval(conn, approval, ts: int) -> None:
@@ -814,6 +925,36 @@ def _unblock_dependents_after_approval(conn, approval, ts: int) -> None:
                 task_id=dep_id, job_id=approval["job_id"],
                 details={"activated_by_approval": approval["id"]},
             )
+
+
+def _notify_approval_resolved(approval: dict[str, Any], approved: bool) -> None:
+    """Best-effort notification about an approval resolution."""
+    try:
+        status = "APPROVED" if approved else "DENIED"
+        risk = approval.get("risk_level", "unknown")
+        desc = approval.get("action_descriptor", "No description")
+        msg = (
+            f"APPROVAL {status}\n"
+            f"ID: {approval['id']}\n"
+            f"Risk: {risk}\n"
+            f"Description: {desc}\n"
+            f"Resolved by: {approval.get('approver', 'unknown')}"
+        )
+        import subprocess
+        result = subprocess.run(
+            [
+                os.path.expanduser("~/.local/bin/signal-cli"),
+                "-a", os.environ.get("SIGNAL_ACCOUNT", "+14048280883"),
+                "send",
+                "-m", msg,
+                "+17063472750",
+            ],
+            capture_output=True, timeout=10,
+        )
+        if result.returncode != 0:
+            print(f"Warning: signal-cli notification failed: {result.stderr.decode()}", file=__import__("sys").stderr)
+    except Exception as exc:
+        print(f"Warning: approval resolution notification failed: {exc}", file=__import__("sys").stderr)
 
 
 def resolve_approval(approval_id: str, approved: bool, approver: str,
@@ -881,9 +1022,13 @@ def resolve_approval(approval_id: str, approved: bool, approver: str,
             },
         )
 
-        return dict(conn.execute(
+        updated = dict(conn.execute(
             "SELECT * FROM approval_requests WHERE id=?", (approval_id,)
         ).fetchone())
+        # Best-effort notification about resolution
+        _notify_approval_resolved(updated, approved)
+
+        return updated
 
 
 def list_pending_approvals() -> list[dict[str, Any]]:
