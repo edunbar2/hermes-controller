@@ -1,0 +1,27 @@
+[Unit]
+Description=Agentic Controller Service
+Documentation=file:/opt/agent-controller/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=agent-controller
+Group=agent-controller
+WorkingDirectory=/opt/agent-controller
+Environment=AGENT_CONTROLLER_CONFIG=/etc/agent-controller/config.toml
+Environment=RUST_LOG=info
+ExecStart=/opt/agent-controller/agent-controller --config /etc/agent-controller/config.toml service
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGINT
+TimeoutStopSec=30
+
+# Conservative hardening. Adjust ReadWritePaths for your project roots and DB/run paths.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ReadWritePaths=/var/lib/agent-controller /srv/netops-share/projects /tmp
+
+[Install]
+WantedBy=multi-user.target

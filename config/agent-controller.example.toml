@@ -1,0 +1,40 @@
+# Agentic Controller configuration
+# Copy to /etc/agent-controller/config.toml for production service installs,
+# or to ./agent-controller.toml for local development.
+
+# Durable SQLite controller database.
+db_path = "/var/lib/agent-controller/controller.db"
+
+# API bind used by `agent-controller service` and `agent-controller serve-api`
+# when --bind is not provided.
+api_bind = "127.0.0.1:18731"
+
+# Poll interval used by `agent-controller run` and `agent-controller service`
+# when --interval is not provided.
+poll_interval_seconds = 10
+
+# Logical controller identity used in leases/events.
+controller_id = "agent-controller-host"
+
+# Default log level if RUST_LOG is not set.
+log_level = "info"
+
+# Hermes executable path. Use an absolute path if systemd cannot find hermes on PATH.
+hermes_command = "hermes"
+
+# Optional base location where projects are expected to live. This is advisory
+# for operators and future defaults; create-project still accepts --root.
+default_project_root = "/srv/netops-share/projects"
+
+# Optional controller-owned run artifact root. If omitted, run artifacts are
+# written under each project at .agent-controller/runs/<task>/<attempt>/.
+run_root = "/var/lib/agent-controller/runs"
+
+# By default Hermes hooks are NOT auto-accepted. Set true only when the host is
+# sandboxed and you intentionally trust the Hermes profile/hook set.
+hermes_accept_hooks = false
+
+# Optional write-token for dashboard/control API mutations. If set, every write
+# endpoint must send: X-Agent-Controller-Token: <token>. Read endpoints remain
+# unauthenticated. Keep api_bind on 127.0.0.1 unless you front it with auth/TLS.
+# api_write_token = "change-me"

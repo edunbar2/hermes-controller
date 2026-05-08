@@ -1,0 +1,8 @@
+db_path = "/srv/netops-share/projects/agent-controller/controller-test.db"
+run_root = "/srv/netops-share/projects/agent-controller/.agent-controller/runs"
+api_bind = "127.0.0.1:18731"
+poll_interval_seconds = 5
+hermes_command = "/home/edunbar/.hermes/hermes-agent/venv/bin/hermes"
+hermes_accept_hooks = false
+log_level = "info"
+api_write_token = "dev-test-token"
