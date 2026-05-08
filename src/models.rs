@@ -161,3 +161,18 @@ pub struct AddDependencyCommandPayload {
     pub depends_on: String,
     pub dependency_type: Option<String>,
 }
+
+/// A row from `git_refs` representing a controller-owned worktree.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorktreeRef {
+    pub id: String,
+    pub project_id: String,
+    pub feature_id: Option<String>,
+    pub task_id: Option<String>,
+    pub branch_name: String,
+    pub worktree_path: Option<String>,
+    pub base_ref: Option<String>,
+    pub base_commit: Option<String>,
+    pub head_commit: Option<String>,
+    pub status: String,
+}

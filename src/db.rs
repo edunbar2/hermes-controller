@@ -32,6 +32,7 @@ impl Database {
         Ok(())
     }
     fn ensure_schema_upgrades(&self)->Result<()> {
+        // tasks columns
         let cols: Vec<String> = {
             let mut stmt = self.conn.prepare("PRAGMA table_info(tasks)")?;
             let rows = stmt
@@ -45,6 +46,21 @@ impl Database {
         if !cols.iter().any(|c| c == "completion_approved_at") {
             self.conn.execute("ALTER TABLE tasks ADD COLUMN completion_approved_at INTEGER", [])?;
         }
+        // git_refs columns (M1: worktree pipeline)
+        let gr_cols: Vec<String> = {
+            let mut stmt = self.conn.prepare("PRAGMA table_info(git_refs)")?;
+            let v = stmt.query_map([], |r| r.get::<_, String>(1))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            v
+        };
+        if !gr_cols.is_empty() && !gr_cols.iter().any(|c| c == "task_id") {
+            self.conn.execute("ALTER TABLE git_refs ADD COLUMN task_id TEXT REFERENCES tasks(id)", [])?;
+        }
+        if !gr_cols.is_empty() && !gr_cols.iter().any(|c| c == "base_ref") {
+            self.conn.execute("ALTER TABLE git_refs ADD COLUMN base_ref TEXT", [])?;
+        }
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_git_refs_task ON git_refs(task_id)", []).ok();
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_git_refs_status ON git_refs(status)", []).ok();
         Ok(())
     }
     pub fn check(&self)->Result<String>{ self.conn.query_row("PRAGMA integrity_check", [], |r| r.get(0)).map_err(Into::into) }
@@ -130,7 +146,7 @@ impl Database {
             if changed != 1 { self.event("task.lease_race_lost","task",&task.id,"dispatcher",serde_json::json!({"agent":agent.name}))?; continue; }
             self.conn.execute("INSERT INTO task_attempts(id,task_id,agent_id,status,started_at) VALUES(?,?,?,'leased',?)", params![attempt_id,task.id,agent.id,ts])?;
             self.event("task.leased","task",&task.id,"dispatcher",serde_json::json!({"agent":agent.name,"attempt":attempt_id,"active_for_agent":self.active_task_count_for_agent(&agent.id)?}))?;
-            return Ok(Some(DispatchUnit{task:self.get_task(&task.id)?,agent,project,policy,attempt_id}));
+            return Ok(Some(DispatchUnit{task:self.get_task(&task.id)?,agent,project,policy,attempt_id,worktree_path:None}));
         } Ok(None)
     }
     pub fn mark_running(&self, task_id:&str, attempt_id:&str)->Result<()> { self.transition_task(task_id,TaskStatus::Running,"dispatcher",None)?; self.conn.execute("UPDATE task_attempts SET status='running' WHERE id=?",[attempt_id])?; Ok(()) }
@@ -345,6 +361,60 @@ Do not return generic success without a review_decision."#,
 
     pub fn record_git_ref(&self,project:&str,feature:Option<&str>,branch:&str,head:Option<&str>)->Result<()> { let p=self.get_project_by_name_or_id(project)?; let fid=feature.map(|f| self.get_feature_by_name_or_id(&p.id,f).map(|x|x.id)).transpose()?; self.conn.execute("INSERT INTO git_refs(id,project_id,feature_id,branch_name,head_commit,status,created_at,updated_at) VALUES(?,?,?,?,?,'active',?,?)", params![new_id("gitref"),p.id,fid,branch,head,now_ts(),now_ts()])?; Ok(()) }
     pub fn record_task_commit(&self,task:&str,commit:&str,branch:&str)->Result<()> { self.conn.execute("INSERT INTO task_commits(task_id,commit_hash,branch_name,created_at) VALUES(?,?,?,?)", params![task,commit,branch,now_ts()])?; self.event("git.task_commit_recorded","task",task,"user",serde_json::json!({"commit":commit,"branch":branch})) }
+
+    /// Record a worktree-tracked git_refs row created for `task_id`. Returns the
+    /// new row id. M1: worktree pipeline.
+    pub fn create_worktree_ref(&self, project_id:&str, feature_id:Option<&str>, task_id:&str, branch:&str, worktree_path:&str, base_ref:&str, base_commit:&str)->Result<String> {
+        let id = new_id("gitref");
+        let ts = now_ts();
+        self.conn.execute(
+            "INSERT INTO git_refs(id,project_id,feature_id,task_id,branch_name,worktree_path,base_ref,base_commit,head_commit,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?, 'active',?,?)",
+            params![id, project_id, feature_id, task_id, branch, worktree_path, base_ref, base_commit, base_commit, ts, ts],
+        )?;
+        self.event("git.worktree_created","task",task_id,"controller",
+            serde_json::json!({"branch":branch,"worktree_path":worktree_path,"base_ref":base_ref,"base_commit":base_commit}))?;
+        Ok(id)
+    }
+
+    /// Update head_commit and status for a worktree git_refs row.
+    pub fn update_worktree_ref(&self, id:&str, head_commit:Option<&str>, status:Option<&str>)->Result<()> {
+        let ts = now_ts();
+        self.conn.execute(
+            "UPDATE git_refs SET head_commit=COALESCE(?,head_commit), status=COALESCE(?,status), updated_at=? WHERE id=?",
+            params![head_commit, status, ts, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_worktree_ref_for_task(&self, task_id:&str)->Result<Option<WorktreeRef>> {
+        self.conn.query_row(
+            "SELECT id,project_id,feature_id,task_id,branch_name,worktree_path,base_ref,base_commit,head_commit,status FROM git_refs WHERE task_id=? AND status IN ('active','merged') ORDER BY created_at DESC LIMIT 1",
+            [task_id],
+            worktree_ref_row,
+        ).optional().map_err(Into::into)
+    }
+
+    pub fn list_worktree_refs(&self, project:Option<&str>, only_active:bool)->Result<Vec<WorktreeRef>> {
+        let base = "SELECT id,project_id,feature_id,task_id,branch_name,worktree_path,base_ref,base_commit,head_commit,status FROM git_refs";
+        let mut sql = String::from(base);
+        let mut clauses:Vec<String> = Vec::new();
+        let mut binds:Vec<String> = Vec::new();
+        if let Some(p) = project {
+            let proj = self.get_project_by_name_or_id(p)?;
+            clauses.push("project_id=?".into()); binds.push(proj.id);
+        }
+        if only_active { clauses.push("status='active'".into()); }
+        if !clauses.is_empty() { sql.push_str(" WHERE "); sql.push_str(&clauses.join(" AND ")); }
+        sql.push_str(" ORDER BY created_at DESC");
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = if binds.is_empty() {
+            stmt.query_map([], worktree_ref_row)?.collect::<rusqlite::Result<Vec<_>>>()?
+        } else {
+            let params:Vec<&dyn rusqlite::ToSql> = binds.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+            stmt.query_map(params.as_slice(), worktree_ref_row)?.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        Ok(rows)
+    }
     pub fn pause_project(&self,project:&str)->Result<()> { self.set_project_status(project,"paused") }
     pub fn resume_project(&self,project:&str)->Result<()> { self.set_project_status(project,"active") }
 
@@ -426,3 +496,18 @@ fn event_row(r:&rusqlite::Row<'_>)->rusqlite::Result<Event>{Ok(Event{id:r.get(0)
 fn approval_row(r:&rusqlite::Row<'_>)->rusqlite::Result<Approval>{Ok(Approval{id:r.get(0)?,project_id:r.get(1)?,task_id:r.get(2)?,risk_level:r.get(3)?,prompt:r.get(4)?,decision:r.get(5)?,decision_by:r.get(6)?,created_at:r.get(7)?,decision_at:r.get(8)?})}
 
 fn command_row(r:&rusqlite::Row<'_>)->rusqlite::Result<ControllerCommand>{Ok(ControllerCommand{id:r.get(0)?,command_type:r.get(1)?,payload_json:r.get(2)?,status:r.get(3)?,requested_by:r.get(4)?,claimed_by:r.get(5)?,created_at:r.get(6)?,claimed_at:r.get(7)?,completed_at:r.get(8)?,result_json:r.get(9)?,error:r.get(10)?})}
+
+fn worktree_ref_row(r:&rusqlite::Row<'_>)->rusqlite::Result<WorktreeRef>{
+    Ok(WorktreeRef{
+        id: r.get(0)?,
+        project_id: r.get(1)?,
+        feature_id: r.get(2)?,
+        task_id: r.get(3)?,
+        branch_name: r.get(4)?,
+        worktree_path: r.get(5)?,
+        base_ref: r.get(6)?,
+        base_commit: r.get(7)?,
+        head_commit: r.get(8)?,
+        status: r.get(9)?,
+    })
+}

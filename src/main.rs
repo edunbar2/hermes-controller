@@ -74,6 +74,34 @@ enum Commands {
     ProcessCommands { #[arg(long, default_value_t=25)] limit:usize, #[arg(long, default_value="controller-cli")] processor:String },
     ServeApi { #[arg(long)] bind:Option<String> },
     Service { #[arg(long)] bind:Option<String>, #[arg(long)] interval:Option<u64> },
+
+    /// Worktree management (M1: worktree pipeline)
+    #[command(subcommand)] Worktree(WorktreeCmd),
+}
+
+#[derive(Subcommand)]
+enum WorktreeCmd {
+    /// Create a new worktree for a task off the project's default branch (or specified base).
+    Create {
+        #[arg(long)] task:String,
+        #[arg(long)] branch:Option<String>,
+        #[arg(long)] base:Option<String>,
+    },
+    /// List all controller-tracked worktrees.
+    List {
+        #[arg(long)] project:Option<String>,
+        #[arg(long, default_value_t=false)] all:bool,
+    },
+    /// Remove a worktree (and its git_refs row).
+    Remove {
+        #[arg(long)] task:String,
+        #[arg(long, default_value_t=false)] force:bool,
+    },
+    /// Show diff between a worktree's HEAD and its base ref.
+    Diff {
+        #[arg(long)] task:String,
+        #[arg(long, default_value_t=false)] stat:bool,
+    },
 }
 
 #[tokio::main]
@@ -139,6 +167,62 @@ async fn main()->Result<()> {
             tokio::select! {
                 r = api::serve(db_for_api, bind) => r?,
                 r = dispatcher::run_loop(&db_path,&cfg.controller_id,interval) => r?,
+            }
+        },
+        Commands::Worktree(sub) => {
+            let db = open(&db_path)?;
+            // state_dir = directory containing the controller DB
+            let state_dir = db_path.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| std::path::PathBuf::from("."));
+            match sub {
+                WorktreeCmd::Create{task, branch, base} => {
+                    let t = db.get_task(&task)?;
+                    let proj = db.get_project_by_id(&t.project_id)?;
+                    let repo = std::path::PathBuf::from(&proj.root_path);
+                    let base_ref = base.unwrap_or(proj.default_branch.clone());
+                    let branch_name = branch.unwrap_or_else(|| format!("task/{}", t.id));
+                    // Always use absolute paths for worktree storage so they don't
+                    // resolve against the git command's cwd (project root).
+                    let abs_state_dir = std::fs::canonicalize(&state_dir).unwrap_or(state_dir.clone());
+                    let wt_path = git_ops::worktree_path_for_task(&abs_state_dir, &t.id);
+                    let created = git_ops::add_worktree(&repo, &wt_path, &branch_name, &base_ref)?;
+                    let wt_str = created.path.to_string_lossy().to_string();
+                    let id = db.create_worktree_ref(&proj.id, t.feature_id.as_deref(), &t.id, &created.branch, &wt_str, &created.base_ref, &created.base_commit)?;
+                    println_json(&serde_json::json!({
+                        "git_ref_id": id,
+                        "task_id": t.id,
+                        "branch": created.branch,
+                        "worktree_path": wt_str,
+                        "base_ref": created.base_ref,
+                        "base_commit": created.base_commit,
+                    }))?;
+                },
+                WorktreeCmd::List{project, all} => {
+                    let rows = db.list_worktree_refs(project.as_deref(), !all)?;
+                    println_json(&rows)?;
+                },
+                WorktreeCmd::Remove{task, force} => {
+                    let row = db.get_worktree_ref_for_task(&task)?
+                        .ok_or_else(|| anyhow::anyhow!("no worktree git_ref for task {task}"))?;
+                    let proj = db.get_project_by_id(&row.project_id)?;
+                    if let Some(wt) = row.worktree_path.as_deref() {
+                        git_ops::remove_worktree(std::path::Path::new(&proj.root_path), std::path::Path::new(wt), force)?;
+                    }
+                    db.update_worktree_ref(&row.id, None, Some("abandoned"))?;
+                    println_json(&serde_json::json!({"removed": row.id, "task_id": task}))?;
+                },
+                WorktreeCmd::Diff{task, stat} => {
+                    let row = db.get_worktree_ref_for_task(&task)?
+                        .ok_or_else(|| anyhow::anyhow!("no worktree git_ref for task {task}"))?;
+                    let wt = row.worktree_path.as_deref()
+                        .ok_or_else(|| anyhow::anyhow!("git_ref has no worktree_path"))?;
+                    let base = row.base_ref.as_deref().unwrap_or("HEAD");
+                    let out = if stat {
+                        git_ops::worktree_diff_stat(std::path::Path::new(wt), base)?
+                    } else {
+                        git_ops::worktree_diff(std::path::Path::new(wt), base)?
+                    };
+                    print!("{out}");
+                },
             }
         },
     };
