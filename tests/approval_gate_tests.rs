@@ -1,4 +1,8 @@
-use agent_controller::{db::Database, dispatcher, models::{RiskLevel, TaskStatus}};
+use agent_controller::{
+    db::Database,
+    dispatcher,
+    models::{RiskLevel, TaskStatus},
+};
 
 #[tokio::test]
 async fn high_risk_dispatch_approval_is_durable_and_completion_gate_is_separate() {
@@ -8,9 +12,13 @@ async fn high_risk_dispatch_approval_is_durable_and_completion_gate_is_separate(
     {
         let db = Database::open(&db_path).unwrap();
         db.init_schema().unwrap();
-        let project = db.create_project("Smoke", dir.path().to_str().unwrap(), None).unwrap();
-        db.register_agent("mock-coder", "coder", "mock", None, &[]).unwrap();
-        db.register_agent("orchestrator", "orchestrator", "mock", None, &[]).unwrap();
+        let project = db
+            .create_project("Smoke", dir.path().to_str().unwrap(), None)
+            .unwrap();
+        db.register_agent("mock-coder", "coder", "mock", None, &[])
+            .unwrap();
+        db.register_agent("orchestrator", "orchestrator", "mock", None, &[])
+            .unwrap();
         db.create_task(
             &project.id,
             None,
@@ -22,23 +30,44 @@ async fn high_risk_dispatch_approval_is_durable_and_completion_gate_is_separate(
             "Acceptance",
             "implementation",
             0,
-        ).unwrap();
+        )
+        .unwrap();
     }
 
-    dispatcher::run_once(&db_path, "test-controller").await.unwrap();
+    dispatcher::run_once(&db_path, "test-controller")
+        .await
+        .unwrap();
 
     let db = Database::open(&db_path).unwrap();
-    let task = db.list_tasks().unwrap().into_iter().find(|t| t.title == "High risk implementation").unwrap();
+    let task = db
+        .list_tasks()
+        .unwrap()
+        .into_iter()
+        .find(|t| t.title == "High risk implementation")
+        .unwrap();
     assert_eq!(task.status, TaskStatus::HumanReviewRequired);
     assert!(task.dispatch_approved_at.is_none());
-    let approval = db.list_approvals(false).unwrap().into_iter().next().unwrap();
-    db.decide_approval(&approval.id, "approve", "test", Some("approved dispatch once")).unwrap();
+    let approval = db
+        .list_approvals(false)
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    db.decide_approval(
+        &approval.id,
+        "approve",
+        "test",
+        Some("approved dispatch once"),
+    )
+    .unwrap();
     let approved_task = db.get_task(&task.id).unwrap();
     assert_eq!(approved_task.status, TaskStatus::Queued);
     assert!(approved_task.dispatch_approved_at.is_some());
 
     drop(db);
-    dispatcher::run_once(&db_path, "test-controller").await.unwrap();
+    dispatcher::run_once(&db_path, "test-controller")
+        .await
+        .unwrap();
 
     let db = Database::open(&db_path).unwrap();
     let after_dispatch = db.get_task(&task.id).unwrap();

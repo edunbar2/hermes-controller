@@ -30,8 +30,12 @@ async fn completed_review_task_completes_parent_task() {
         .unwrap();
     }
 
-    dispatcher::run_once(&db_path, "test-controller").await.unwrap();
-    dispatcher::run_once(&db_path, "test-controller").await.unwrap();
+    dispatcher::run_once(&db_path, "test-controller")
+        .await
+        .unwrap();
+    dispatcher::run_once(&db_path, "test-controller")
+        .await
+        .unwrap();
 
     let db = Database::open(&db_path).unwrap();
     let tasks = db.list_tasks().unwrap();

@@ -10,7 +10,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Mutex as StdMutex;
+use std::sync::{Mutex as StdMutex, OnceLock};
 
 /// Shell out to git from a given directory and return stdout (trimmed).
 pub fn run_git(cwd: &Path, args: &[&str]) -> Result<String> {
@@ -50,8 +50,7 @@ pub fn is_git_repo(path: &Path) -> bool {
 
 /// Initialize an empty git repo at `root` if one does not already exist.
 pub fn init_repo(root: &Path) -> Result<()> {
-    std::fs::create_dir_all(root)
-        .with_context(|| format!("create_dir_all {}", root.display()))?;
+    std::fs::create_dir_all(root).with_context(|| format!("create_dir_all {}", root.display()))?;
     if !is_git_repo(root) {
         run_git(root, &["init"])?;
     }
@@ -166,10 +165,7 @@ pub fn add_worktree(
 
     if local_branch_exists(repo_root, branch_name) {
         // Reuse existing branch (don't pass -b)
-        run_git(
-            repo_root,
-            &["worktree", "add", wt_str, branch_name],
-        )?;
+        run_git(repo_root, &["worktree", "add", wt_str, branch_name])?;
     } else {
         run_git(
             repo_root,
@@ -213,20 +209,159 @@ pub fn remove_worktree(repo_root: &Path, worktree_path: &Path, force: bool) -> R
 /// Diff between `base_ref` and HEAD of the worktree. Returns full unified
 /// diff text. Use sparingly for large diffs.
 pub fn worktree_diff(worktree_path: &Path, base_ref: &str) -> Result<String> {
-    run_git(worktree_path, &["diff", &format!("{base_ref}...HEAD")])
+    // Use two-dot diff against the working tree, not base...HEAD, so uncommitted
+    // agent edits are reviewable. Agents are not required to create commits.
+    let mut diff = run_git(worktree_path, &["diff", base_ref])?;
+    for file in untracked_files(worktree_path)? {
+        if !diff.is_empty() {
+            diff.push('\n');
+        }
+        diff.push_str(&synthetic_untracked_diff(worktree_path, &file)?);
+    }
+    Ok(diff)
 }
 
-/// Diff stat (`--stat`) between base_ref and worktree HEAD. Cheap to display.
+/// Diff stat (`--stat`) between base_ref and the worktree. Cheap to display.
 pub fn worktree_diff_stat(worktree_path: &Path, base_ref: &str) -> Result<String> {
-    run_git(
+    let mut stat = run_git(worktree_path, &["diff", "--stat", base_ref])?;
+    for file in untracked_files(worktree_path)? {
+        if !stat.is_empty() {
+            stat.push('\n');
+        }
+        let line_count = std::fs::read_to_string(worktree_path.join(&file))
+            .map(|s| s.lines().count().max(1))
+            .unwrap_or(1);
+        stat.push_str(&format!(" {file} | {line_count} +"));
+    }
+    Ok(stat)
+}
+
+/// Name-only changed files between base_ref and the worktree.
+pub fn worktree_changed_files(worktree_path: &Path, base_ref: &str) -> Result<Vec<String>> {
+    let out = run_git(worktree_path, &["diff", "--name-only", base_ref])?;
+    let mut files: Vec<String> = out
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect();
+    for file in untracked_files(worktree_path)? {
+        if !files.iter().any(|f| f == &file) {
+            files.push(file);
+        }
+    }
+    Ok(files)
+}
+
+fn untracked_files(worktree_path: &Path) -> Result<Vec<String>> {
+    let out = run_git(
         worktree_path,
-        &["diff", "--stat", &format!("{base_ref}...HEAD")],
-    )
+        &["ls-files", "--others", "--exclude-standard"],
+    )?;
+    Ok(out
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect())
+}
+
+fn synthetic_untracked_diff(worktree_path: &Path, file: &str) -> Result<String> {
+    let content = std::fs::read_to_string(worktree_path.join(file))
+        .with_context(|| format!("read untracked file {}", worktree_path.join(file).display()))?;
+    let line_count = content.lines().count().max(1);
+    let mut out = format!(
+        "diff --git a/{file} b/{file}
+new file mode 100644
+--- /dev/null
++++ b/{file}
+@@ -0,0 +1,{line_count} @@
+"
+    );
+    for line in content.lines() {
+        out.push('+');
+        out.push_str(line);
+        out.push('\n');
+    }
+    Ok(out)
 }
 
 /// True if the worktree has no uncommitted changes.
 pub fn worktree_is_clean(worktree_path: &Path) -> Result<bool> {
     Ok(run_git(worktree_path, &["status", "--porcelain"])?.is_empty())
+}
+
+/// Ensure a local branch exists at `base_ref`.
+pub fn ensure_branch(root: &Path, branch: &str, base_ref: &str) -> Result<()> {
+    if !local_branch_exists(root, branch) {
+        run_git(root, &["branch", branch, base_ref])?;
+    }
+    Ok(())
+}
+
+/// Checkout an existing branch in the repository root.
+pub fn checkout(root: &Path, branch: &str) -> Result<()> {
+    run_git(root, &["checkout", branch])?;
+    Ok(())
+}
+
+/// Commit all current worktree changes if any exist.
+pub fn commit_all_if_dirty(worktree_path: &Path, message: &str) -> Result<Option<String>> {
+    if worktree_is_clean(worktree_path)? {
+        return Ok(None);
+    }
+    run_git(worktree_path, &["add", "-A"])?;
+    run_git(worktree_path, &["commit", "-m", message])?;
+    Ok(rev_parse(worktree_path, "HEAD"))
+}
+
+/// Squash-merge a task branch into a feature branch and return the resulting commit SHA.
+pub fn squash_merge_branch(
+    root: &Path,
+    feature_branch: &str,
+    task_branch: &str,
+    message: &str,
+) -> Result<String> {
+    if !is_clean(root)? {
+        bail!(
+            "repository root {} is not clean; refusing squash merge",
+            root.display()
+        );
+    }
+    checkout(root, feature_branch)?;
+    run_git(root, &["merge", "--squash", task_branch])?;
+    run_git(root, &["commit", "-m", message])?;
+    rev_parse(root, "HEAD").ok_or_else(|| anyhow!("could not resolve HEAD after squash merge"))
+}
+
+/// Rebase the task worktree branch onto the current feature branch before squash merge.
+pub fn rebase_onto(worktree_path: &Path, feature_branch: &str) -> Result<()> {
+    match run_git(worktree_path, &["rebase", feature_branch]) {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            let conflicts = conflicted_files(worktree_path).unwrap_or_default();
+            let _ = run_git(worktree_path, &["rebase", "--abort"]);
+            if conflicts.is_empty() {
+                Err(e)
+            } else {
+                bail!(
+                    "rebase onto {feature_branch} failed; conflicts: {}",
+                    conflicts.join(", ")
+                )
+            }
+        }
+    }
+}
+
+/// Files currently marked unmerged/conflicted in a worktree.
+pub fn conflicted_files(worktree_path: &Path) -> Result<Vec<String>> {
+    let out = run_git(worktree_path, &["diff", "--name-only", "--diff-filter=U"])?;
+    Ok(out
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect())
 }
 
 /// Per-repository mutex set: `git worktree add` against the same source
@@ -244,15 +379,25 @@ impl WorktreeLocks {
     /// Acquire the lock for a given repo root. Returns an owned guard that
     /// lives as long as the caller needs it.
     pub fn lock_for(&self, repo_root: &Path) -> std::sync::Arc<StdMutex<()>> {
-        let mut guard = self
-            .locks
-            .lock()
-            .expect("worktree locks poisoned");
+        let canonical =
+            std::fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+        let mut guard = self.locks.lock().expect("worktree locks poisoned");
         guard
-            .entry(repo_root.to_path_buf())
+            .entry(canonical)
             .or_insert_with(|| std::sync::Arc::new(StdMutex::new(())))
             .clone()
     }
+}
+
+static WORKTREE_LOCKS: OnceLock<WorktreeLocks> = OnceLock::new();
+
+/// Global per-repository lock used by the controller before git worktree add/remove
+/// and feature-branch squash merges. Git serializes poorly when multiple worktree
+/// mutations target the same source repository at once.
+pub fn lock_for_repo(repo_root: &Path) -> std::sync::Arc<StdMutex<()>> {
+    WORKTREE_LOCKS
+        .get_or_init(WorktreeLocks::new)
+        .lock_for(repo_root)
 }
 
 /// Compute the worktree path under `<state_dir>/.worktrees/<task_id>`.
@@ -318,7 +463,9 @@ mod tests {
         assert_eq!(created.branch, "task/abc");
         assert!(wt.exists());
         let entries = list_worktrees(&root).unwrap();
-        assert!(entries.iter().any(|e| e.branch.as_deref() == Some("task/abc")));
+        assert!(entries
+            .iter()
+            .any(|e| e.branch.as_deref() == Some("task/abc")));
     }
 
     #[test]
@@ -364,7 +511,9 @@ mod tests {
         remove_worktree(&root, &wt, true).unwrap();
         assert!(!wt.exists());
         let entries = list_worktrees(&root).unwrap();
-        assert!(!entries.iter().any(|e| e.branch.as_deref() == Some("task/rm")));
+        assert!(!entries
+            .iter()
+            .any(|e| e.branch.as_deref() == Some("task/rm")));
     }
 
     #[test]

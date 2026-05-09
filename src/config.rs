@@ -1,6 +1,9 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::{env, path::{Path, PathBuf}};
+use std::{
+    env,
+    path::{Path, PathBuf},
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -57,9 +60,15 @@ impl ControllerConfig {
         }
     }
 
-    pub fn db_path(&self) -> &Path { &self.db_path }
-    pub fn api_bind(&self, cli_bind: Option<String>) -> String { cli_bind.unwrap_or_else(|| self.api_bind.clone()) }
-    pub fn poll_interval(&self, cli_interval: Option<u64>) -> u64 { cli_interval.unwrap_or(self.poll_interval_seconds) }
+    pub fn db_path(&self) -> &Path {
+        &self.db_path
+    }
+    pub fn api_bind(&self, cli_bind: Option<String>) -> String {
+        cli_bind.unwrap_or_else(|| self.api_bind.clone())
+    }
+    pub fn poll_interval(&self, cli_interval: Option<u64>) -> u64 {
+        cli_interval.unwrap_or(self.poll_interval_seconds)
+    }
 
     fn resolve_relative_paths(&mut self, base: &Path) -> Result<()> {
         self.db_path = absolutize_from(base, &self.db_path)?;
@@ -73,23 +82,49 @@ impl ControllerConfig {
     }
 
     fn apply_env_overrides(&mut self) -> Result<()> {
-        if let Ok(v) = env::var("AGENT_CONTROLLER_DB") { self.db_path = PathBuf::from(v); }
-        if let Ok(v) = env::var("AGENT_CONTROLLER_API_BIND") { self.api_bind = v; }
-        if let Ok(v) = env::var("AGENT_CONTROLLER_POLL_INTERVAL") { self.poll_interval_seconds = v.parse().context("AGENT_CONTROLLER_POLL_INTERVAL must be an integer")?; }
-        if let Ok(v) = env::var("AGENT_CONTROLLER_ID") { self.controller_id = v; }
-        if let Ok(v) = env::var("AGENT_CONTROLLER_LOG_LEVEL") { self.log_level = v; }
-        if let Ok(v) = env::var("AGENT_CONTROLLER_HERMES_COMMAND") { self.hermes_command = v; }
-        if let Ok(v) = env::var("AGENT_CONTROLLER_HERMES_ACCEPT_HOOKS") { self.hermes_accept_hooks = matches!(v.as_str(), "1"|"true"|"yes"|"on"); }
-        if let Ok(v) = env::var("AGENT_CONTROLLER_API_WRITE_TOKEN") { self.api_write_token = Some(v); }
-        if let Ok(v) = env::var("AGENT_CONTROLLER_PROJECT_ROOT") { self.default_project_root = Some(PathBuf::from(v)); }
-        if let Ok(v) = env::var("AGENT_CONTROLLER_RUN_ROOT") { self.run_root = Some(PathBuf::from(v)); }
+        if let Ok(v) = env::var("AGENT_CONTROLLER_DB") {
+            self.db_path = PathBuf::from(v);
+        }
+        if let Ok(v) = env::var("AGENT_CONTROLLER_API_BIND") {
+            self.api_bind = v;
+        }
+        if let Ok(v) = env::var("AGENT_CONTROLLER_POLL_INTERVAL") {
+            self.poll_interval_seconds = v
+                .parse()
+                .context("AGENT_CONTROLLER_POLL_INTERVAL must be an integer")?;
+        }
+        if let Ok(v) = env::var("AGENT_CONTROLLER_ID") {
+            self.controller_id = v;
+        }
+        if let Ok(v) = env::var("AGENT_CONTROLLER_LOG_LEVEL") {
+            self.log_level = v;
+        }
+        if let Ok(v) = env::var("AGENT_CONTROLLER_HERMES_COMMAND") {
+            self.hermes_command = v;
+        }
+        if let Ok(v) = env::var("AGENT_CONTROLLER_HERMES_ACCEPT_HOOKS") {
+            self.hermes_accept_hooks = matches!(v.as_str(), "1" | "true" | "yes" | "on");
+        }
+        if let Ok(v) = env::var("AGENT_CONTROLLER_API_WRITE_TOKEN") {
+            self.api_write_token = Some(v);
+        }
+        if let Ok(v) = env::var("AGENT_CONTROLLER_PROJECT_ROOT") {
+            self.default_project_root = Some(PathBuf::from(v));
+        }
+        if let Ok(v) = env::var("AGENT_CONTROLLER_RUN_ROOT") {
+            self.run_root = Some(PathBuf::from(v));
+        }
         Ok(())
     }
 }
 
 pub fn config_path(explicit_path: Option<&Path>) -> Option<PathBuf> {
-    if let Some(path) = explicit_path { return Some(path.to_path_buf()); }
-    if let Ok(path) = env::var("AGENT_CONTROLLER_CONFIG") { return Some(PathBuf::from(path)); }
+    if let Some(path) = explicit_path {
+        return Some(path.to_path_buf());
+    }
+    if let Ok(path) = env::var("AGENT_CONTROLLER_CONFIG") {
+        return Some(PathBuf::from(path));
+    }
     let candidates = [
         PathBuf::from("agent-controller.toml"),
         PathBuf::from("config/agent-controller.toml"),
@@ -99,6 +134,8 @@ pub fn config_path(explicit_path: Option<&Path>) -> Option<PathBuf> {
 }
 
 fn absolutize_from(base: &Path, path: &Path) -> Result<PathBuf> {
-    if path.is_absolute() { return Ok(path.to_path_buf()); }
+    if path.is_absolute() {
+        return Ok(path.to_path_buf());
+    }
     Ok(base.join(path))
 }
